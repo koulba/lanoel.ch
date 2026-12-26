@@ -221,6 +221,9 @@ $letterIndex = 0;
                                     <a href="profile/view.php?id=<?= $team['player2_id'] ?>" class="team-player-link">
                                         <?= htmlspecialchars($team['player2_name']) ?>
                                     </a>
+                                <?php elseif ($team['player1_name'] && $team['player2_id'] === null): ?>
+                                    🏇
+                                    <a href="profile/view.php?id=<?= $team['player1_id'] ?>" class="team-player-link">Solo</a>
                                 <?php else: ?>
                                     ⚠️ Équipe incomplète
                                 <?php endif; ?>
@@ -243,6 +246,8 @@ $letterIndex = 0;
                                         <a href="profile/view.php?id=<?= $team['player1_id'] ?>" class="team-player-link"><?= htmlspecialchars($team['player1_name']) ?></a>
                                         &
                                         <a href="profile/view.php?id=<?= $team['player2_id'] ?>" class="team-player-link"><?= htmlspecialchars($team['player2_name']) ?></a>
+                                    <?php elseif ($team['player1_name'] && $team['player2_id'] === null): ?>
+                                        🏇 <a href="profile/view.php?id=<?= $team['player1_id'] ?>" class="team-player-link">Solo</a>
                                     <?php else: ?>
                                         ⚠️ Équipe incomplète
                                     <?php endif; ?>
