@@ -415,6 +415,7 @@ tbody tr:hover { background: rgba(255,255,255,.03); }
 .time-slot { color: var(--muted); font-family: var(--font-mono); font-size: .9rem; }
 .current-game { background: linear-gradient(90deg, var(--accent-soft), transparent 70%); box-shadow: inset 3px 0 0 var(--accent); }
 .current-game .game-name::before { content: "🔴 "; }
+.schedule-day td { font-family: var(--font-mono); font-size: .8rem; letter-spacing: .12em; text-transform: uppercase; color: var(--accent); background: var(--panel-3); padding-top: 14px; }
 .ranking-list { display: grid; gap: 6px; }
 .rank-item { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 16px 18px; background: var(--panel-3); border: 1px solid var(--line); border-radius: var(--radius-sm); transition: all .3s; }
 .rank-item:hover { transform: translateX(4px); border-color: var(--line-2); }

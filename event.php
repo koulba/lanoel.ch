@@ -58,10 +58,28 @@ include 'includes/header.php';
             <tbody>
                 <?php
                 // Format : ['game' => 'Nom', 'start' => '14h00', 'end' => '15h30', 'day' => 1]
-                $schedule = [];
+                // 'end' => null pour un créneau sans heure de fin
+                $schedule = [
+                    ['game' => 'Super Battle Golf',      'start' => '13h00', 'end' => '15h00', 'day' => 1],
+                    ['game' => 'Pratfall',               'start' => '15h30', 'end' => '17h30', 'day' => 1],
+                    ['game' => 'TM',                     'start' => '18h00', 'end' => '20h00', 'day' => 1],
+                    ['game' => 'MIAMIAM 🍽️',             'start' => '20h00', 'end' => '21h00', 'day' => 1],
+                    ['game' => 'BAPBAP',                 'start' => '21h00', 'end' => '23h00', 'day' => 1],
+                    ['game' => 'GeoGuessr',              'start' => '10h00', 'end' => '12h00', 'day' => 2],
+                    ['game' => 'MIAMIAM 🍽️',             'start' => '12h00', 'end' => '13h00', 'day' => 2],
+                    ['game' => 'Just Volleyball',        'start' => '13h00', 'end' => '15h00', 'day' => 2],
+                    ['game' => 'Fall Guys',              'start' => '15h30', 'end' => '17h30', 'day' => 2],
+                    ['game' => "A Gentlemen's Dispute",  'start' => '18h00', 'end' => '20h00', 'day' => 2],
+                    ['game' => 'Remise des prix 🏆',     'start' => '20h15', 'end' => null,    'day' => 2],
+                ];
+
+                $dayTitles = [1 => 'Dimanche 27.12', 2 => 'Lundi 28.12'];
 
                 // Fonction pour calculer la durée
                 function calculateDuration($start, $end) {
+                    if ($end === null) {
+                        return '—';
+                    }
                     $start_minutes = intval(substr($start, 0, 2)) * 60 + intval(substr($start, 3, 2));
                     $end_minutes = intval(substr($end, 0, 2)) * 60 + intval(substr($end, 3, 2));
 
@@ -81,30 +99,26 @@ include 'includes/header.php';
 
                 // Fonction pour vérifier si c'est le jeu en cours
                 function isCurrentGame($start, $end, $day) {
-                    $now = new DateTime();
+                    $now = new DateTime('now', new DateTimeZone('Europe/Zurich'));
 
-                    // Date de début de l'événement (27.12.2025)
-                    $eventStartDate = new DateTime('2025-12-27');
+                    // Jours de l'événement : 27.12.2026 et 28.12.2026
+                    $eventDays = ['2026-12-27' => 1, '2026-12-28' => 2];
+                    $currentDay = $eventDays[$now->format('Y-m-d')] ?? null;
 
-                    // Calculer le jour actuel par rapport au début de l'événement
-                    $currentDay = 1;
-                    if ($now->format('Y-m-d') === '2025-12-27') {
-                        $currentDay = 1;
-                    } elseif ($now->format('Y-m-d') === '2025-12-28') {
-                        $currentDay = 2;
-                    } else {
-                        // Si on n'est pas dans les dates de l'événement, rien n'est en cours
-                        return false;
-                    }
-
-                    // Si ce n'est pas le bon jour, ce n'est pas le jeu en cours
-                    if ($day !== $currentDay) {
+                    // Hors des dates de l'événement ou pas le bon jour : rien n'est en cours
+                    if ($currentDay === null || $day !== $currentDay) {
                         return false;
                     }
 
                     // Convertir en minutes
                     $current_minutes = intval($now->format('H')) * 60 + intval($now->format('i'));
                     $start_minutes = intval(substr($start, 0, 2)) * 60 + intval(substr($start, 3, 2));
+
+                    if ($end === null) {
+                        // Pas d'heure de fin : en cours dès le début jusqu'à minuit
+                        return $current_minutes >= $start_minutes;
+                    }
+
                     $end_minutes = intval(substr($end, 0, 2)) * 60 + intval(substr($end, 3, 2));
 
                     if ($end_minutes < $start_minutes) {
@@ -121,15 +135,20 @@ include 'includes/header.php';
                     </tr>
                 <?php endif;
 
+                $previousDay = null;
                 foreach ($schedule as $item):
                     $duration = calculateDuration($item['start'], $item['end']);
                     $isCurrent = isCurrentGame($item['start'], $item['end'], $item['day']);
-                    $dayLabel = $item['day'] === 2 ? ' <span style="color: var(--primary); font-size: 0.8em;">(Jour 2)</span>' : '';
-                ?>
+                    if ($item['day'] !== $previousDay):
+                        $previousDay = $item['day']; ?>
+                    <tr class="schedule-day">
+                        <td colspan="4"><?= $dayTitles[$item['day']] ?></td>
+                    </tr>
+                    <?php endif; ?>
                     <tr class="<?= $isCurrent ? 'current-game' : '' ?>">
-                        <td class="game-name"><?= htmlspecialchars($item['game']) ?><?= $dayLabel ?></td>
+                        <td class="game-name"><?= htmlspecialchars($item['game']) ?></td>
                         <td class="time-slot"><?= $item['start'] ?></td>
-                        <td class="time-slot"><?= $item['end'] ?></td>
+                        <td class="time-slot"><?= $item['end'] ?? '—' ?></td>
                         <td class="time-slot"><?= $duration ?></td>
                     </tr>
                 <?php endforeach; ?>
