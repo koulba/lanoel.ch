@@ -5,153 +5,207 @@ if (!isLoggedIn() || !isAdmin()) {
     redirect('../login.php');
 }
 
-$success = '';
-$error = '';
-
-// Ajouter des points
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add_points'])) {
-    $scoringMode = $_POST['scoring_mode'] ?? 'manual';
-
-    // Récupérer les bonnes valeurs selon le mode
-    if ($scoringMode === 'preset') {
-        $teamId = $_POST['team_id'] ?? null;
-        $gameId = $_POST['game_id'] ?? null;
-    } else {
-        $teamId = $_POST['manual_team_id'] ?? null;
-        $gameId = $_POST['manual_game_id'] ?? null;
+// Colonnes pour mémoriser la place de chaque joueur dans les jeux individuels
+function ensurePointsHistoryPositions($pdo) {
+    if (!empty($_SESSION['points_history_schema_v1'])) return;
+    $hasColumn = $pdo->query("SHOW COLUMNS FROM points_history LIKE 'player1_position'")->fetch();
+    if (!$hasColumn) {
+        $pdo->exec("ALTER TABLE points_history
+            ADD COLUMN player1_position INT DEFAULT NULL,
+            ADD COLUMN player2_position INT DEFAULT NULL");
     }
+    $_SESSION['points_history_schema_v1'] = 1;
+}
+ensurePointsHistoryPositions($pdo);
 
-    $position = isset($_POST['position']) ? intval($_POST['position']) : null;
-
-    if ($scoringMode === 'preset' && $position && $gameId && $teamId) {
-        // Mode barème : récupérer les points selon la position
-        $stmt = $pdo->prepare("
-            SELECT scoring_mode FROM games WHERE id = ?
-        ");
-        $stmt->execute([$gameId]);
-        $game = $stmt->fetch();
-
-        // Récupérer les points du barème
-        $stmt = $pdo->prepare("
-            SELECT points FROM scoring_preset_details
-            WHERE preset_id = 1 AND position = ?
-        ");
-        $stmt->execute([$position]);
-        $presetPoints = $stmt->fetch();
-
-        if ($presetPoints && $game) {
-            $pointsToAdd = $presetPoints['points'];
-
-            if ($game['scoring_mode'] === 'individual') {
-                // Mode individuel : demander les points de chaque joueur
-                $player1Points = isset($_POST['player1_points']) ? intval($_POST['player1_points']) : 0;
-                $player2Points = isset($_POST['player2_points']) ? intval($_POST['player2_points']) : 0;
-                $pointsToAdd = $player1Points + $player2Points;
-
-                // Enregistrer avec détails individuels
-                $stmt = $pdo->prepare("UPDATE teams SET points = points + ? WHERE id = ?");
-                $stmt->execute([$pointsToAdd, $teamId]);
-
-                $stmt = $pdo->prepare("
-                    INSERT INTO points_history (team_id, game_id, points, player1_points, player2_points, position, reason)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                ");
-                $stmt->execute([$teamId, $gameId, $pointsToAdd, $player1Points, $player2Points, $position, "Position $position"]);
-            } else {
-                // Mode équipe : ajouter directement les points
-                $stmt = $pdo->prepare("UPDATE teams SET points = points + ? WHERE id = ?");
-                $stmt->execute([$pointsToAdd, $teamId]);
-
-                $stmt = $pdo->prepare("
-                    INSERT INTO points_history (team_id, game_id, points, position, reason)
-                    VALUES (?, ?, ?, ?, ?)
-                ");
-                $stmt->execute([$teamId, $gameId, $pointsToAdd, $position, "Position $position"]);
-            }
-
-            $success = "Points ajoutés avec succès ! (+$pointsToAdd pts)";
-        }
-    } elseif ($scoringMode === 'manual') {
-        // Mode manuel
-        $points = intval($_POST['manual_points'] ?? 0);
-        $reason = $_POST['reason'] ?? '';
-
-        if ($teamId && $points != 0) {
-            // Ajouter les points à l'équipe
-            $stmt = $pdo->prepare("UPDATE teams SET points = points + ? WHERE id = ?");
-            $stmt->execute([$points, $teamId]);
-
-            // Enregistrer dans l'historique
-            $stmt = $pdo->prepare("INSERT INTO points_history (team_id, game_id, points, reason) VALUES (?, ?, ?, ?)");
-            $stmt->execute([$teamId, $gameId, $points, $reason]);
-
-            $success = "Points ajoutés avec succès !";
-        } else {
-            $error = "Veuillez remplir tous les champs obligatoires.";
-        }
-    }
+// Barème : position => points (au-delà du barème : 0 point)
+$preset = [];
+foreach ($pdo->query("SELECT position, points FROM scoring_preset_details WHERE preset_id = 1 ORDER BY position") as $row) {
+    $preset[(int)$row['position']] = (int)$row['points'];
+}
+function pointsForPosition($preset, $position) {
+    return $preset[$position] ?? 0;
 }
 
-// Supprimer une entrée de l'historique et ajuster les points
-if (isset($_GET['delete'])) {
-    $id = $_GET['delete'];
-    
-    // Récupérer l'entrée
-    $stmt = $pdo->prepare("SELECT team_id, points FROM points_history WHERE id = ?");
-    $stmt->execute([$id]);
-    $entry = $stmt->fetch();
-    
-    if ($entry) {
-        // Retirer les points
-        $stmt = $pdo->prepare("UPDATE teams SET points = points - ? WHERE id = ?");
-        $stmt->execute([$entry['points'], $entry['team_id']]);
-        
-        // Supprimer l'entrée
-        $stmt = $pdo->prepare("DELETE FROM points_history WHERE id = ?");
-        $stmt->execute([$id]);
-        
-        $success = "Entrée supprimée et points ajustés !";
-    }
-}
+// Les lignes « classement » d'un jeu (par opposition aux bonus/malus saisis à la main)
+const RANKED_ROWS = "(position IS NOT NULL OR player1_position IS NOT NULL OR player2_position IS NOT NULL)";
 
-// Récupérer toutes les équipes
-$stmt = $pdo->query("SELECT id, name, points FROM teams ORDER BY name");
-$teams = $stmt->fetchAll();
-
-// Récupérer tous les jeux avec leur mode de scoring
-$stmt = $pdo->query("SELECT id, name, scoring_mode FROM games ORDER BY name");
-$games = $stmt->fetchAll();
-
-// Récupérer le barème de points
-$stmt = $pdo->query("
-    SELECT position, points
-    FROM scoring_preset_details
-    WHERE preset_id = 1
-    ORDER BY position
-");
-$preset = $stmt->fetchAll();
-
-// Récupérer les joueurs de chaque équipe pour le mode individuel
-$stmt = $pdo->query("
-    SELECT t.id as team_id,
-           u1.username as player1_name,
-           u2.username as player2_name
+// Équipes avec leurs joueurs
+$teams = $pdo->query("
+    SELECT t.id, t.name, t.points, t.player1_id, t.player2_id,
+           u1.username AS player1_name, u2.username AS player2_name
     FROM teams t
     LEFT JOIN users u1 ON t.player1_id = u1.id
     LEFT JOIN users u2 ON t.player2_id = u2.id
-");
-$teamPlayers = [];
-while ($row = $stmt->fetch()) {
-    $teamPlayers[$row['team_id']] = [
-        'player1' => $row['player1_name'],
-        'player2' => $row['player2_name']
-    ];
+    ORDER BY t.name
+")->fetchAll();
+
+$success = '';
+$error = '';
+
+// ---------------------------------------------------------------------------
+// Changer le mode de score d'un jeu (équipe / individuel)
+// ---------------------------------------------------------------------------
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['set_mode'])) {
+    $gameId = (int)$_POST['game_id'];
+    $mode = $_POST['scoring_mode'] === 'individual' ? 'individual' : 'team';
+    $pdo->prepare("UPDATE games SET scoring_mode = ? WHERE id = ?")->execute([$mode, $gameId]);
+    redirect('points.php?game=' . $gameId);
 }
 
-// Récupérer l'historique des points
-$stmt = $pdo->query("
-    SELECT ph.*, t.name as team_name, g.name as game_name,
-           u1.username as player1_name, u2.username as player2_name
+// ---------------------------------------------------------------------------
+// Enregistrer le classement complet d'un jeu (remplace la saisie précédente)
+// ---------------------------------------------------------------------------
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_game_scores'])) {
+    $gameId = (int)$_POST['game_id'];
+    $stmt = $pdo->prepare("SELECT id, scoring_mode FROM games WHERE id = ?");
+    $stmt->execute([$gameId]);
+    $game = $stmt->fetch();
+    $positions = $_POST['pos'] ?? [];
+
+    if ($game) {
+        $pdo->beginTransaction();
+        try {
+            // 1. Annuler l'ancien classement de ce jeu
+            $stmt = $pdo->prepare("SELECT id, team_id, points FROM points_history WHERE game_id = ? AND " . RANKED_ROWS);
+            $stmt->execute([$gameId]);
+            $undo = $pdo->prepare("UPDATE teams SET points = points - ? WHERE id = ?");
+            $del = $pdo->prepare("DELETE FROM points_history WHERE id = ?");
+            foreach ($stmt->fetchAll() as $old) {
+                $undo->execute([$old['points'], $old['team_id']]);
+                $del->execute([$old['id']]);
+            }
+
+            // 2. Enregistrer le nouveau
+            $add = $pdo->prepare("UPDATE teams SET points = points + ? WHERE id = ?");
+            $insertTeam = $pdo->prepare("
+                INSERT INTO points_history (team_id, game_id, points, position, reason)
+                VALUES (?, ?, ?, ?, ?)
+            ");
+            $insertIndividual = $pdo->prepare("
+                INSERT INTO points_history (team_id, game_id, points, player1_points, player2_points, player1_position, player2_position, reason)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ");
+            $saved = 0;
+
+            foreach ($teams as $team) {
+                $tid = $team['id'];
+                if ($game['scoring_mode'] === 'individual') {
+                    $p1 = (int)($positions[$tid][1] ?? 0) ?: null;
+                    $p2 = (int)($positions[$tid][2] ?? 0) ?: null;
+                    if (!$p1 && !$p2) continue;
+                    $pts1 = $p1 ? pointsForPosition($preset, $p1) : 0;
+                    $pts2 = $p2 ? pointsForPosition($preset, $p2) : 0;
+                    $insertIndividual->execute([$tid, $gameId, $pts1 + $pts2, $pts1, $pts2, $p1, $p2, 'Classement individuel']);
+                    $add->execute([$pts1 + $pts2, $tid]);
+                } else {
+                    $p = (int)($positions[$tid] ?? 0);
+                    if ($p <= 0) continue;
+                    $pts = pointsForPosition($preset, $p);
+                    $insertTeam->execute([$tid, $gameId, $pts, $p, "Position $p"]);
+                    $add->execute([$pts, $tid]);
+                }
+                $saved++;
+            }
+
+            $pdo->commit();
+            $_SESSION['success_message'] = "Classement enregistré ($saved équipe(s)).";
+        } catch (Throwable $e) {
+            $pdo->rollBack();
+            $_SESSION['error_message'] = "Erreur, rien n'a été enregistré : " . $e->getMessage();
+        }
+    }
+    redirect('points.php?game=' . $gameId);
+}
+
+// ---------------------------------------------------------------------------
+// Bonus / malus manuel
+// ---------------------------------------------------------------------------
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add_bonus'])) {
+    $teamId = (int)($_POST['team_id'] ?? 0);
+    $gameId = (int)($_POST['game_id'] ?? 0) ?: null;
+    $points = (int)($_POST['points'] ?? 0);
+    $reason = trim($_POST['reason'] ?? '');
+
+    if ($teamId && $points !== 0) {
+        $pdo->prepare("UPDATE teams SET points = points + ? WHERE id = ?")->execute([$points, $teamId]);
+        $pdo->prepare("INSERT INTO points_history (team_id, game_id, points, reason) VALUES (?, ?, ?, ?)")
+            ->execute([$teamId, $gameId, $points, $reason]);
+        $_SESSION['success_message'] = "Bonus/malus enregistré (" . ($points > 0 ? '+' : '') . "$points pts).";
+    } else {
+        $_SESSION['error_message'] = "Choisissez une équipe et un nombre de points différent de 0.";
+    }
+    redirect('points.php' . (isset($_GET['game']) ? '?game=' . (int)$_GET['game'] : ''));
+}
+
+// ---------------------------------------------------------------------------
+// Supprimer une entrée de l'historique et ajuster les points
+// ---------------------------------------------------------------------------
+if (isset($_GET['delete'])) {
+    $stmt = $pdo->prepare("SELECT team_id, points FROM points_history WHERE id = ?");
+    $stmt->execute([(int)$_GET['delete']]);
+    $entry = $stmt->fetch();
+    if ($entry) {
+        $pdo->prepare("UPDATE teams SET points = points - ? WHERE id = ?")->execute([$entry['points'], $entry['team_id']]);
+        $pdo->prepare("DELETE FROM points_history WHERE id = ?")->execute([(int)$_GET['delete']]);
+        $_SESSION['success_message'] = "Entrée supprimée et points ajustés.";
+    }
+    redirect('points.php');
+}
+
+if (isset($_SESSION['success_message'])) { $success = $_SESSION['success_message']; unset($_SESSION['success_message']); }
+if (isset($_SESSION['error_message']))   { $error = $_SESSION['error_message'];     unset($_SESSION['error_message']); }
+
+// ---------------------------------------------------------------------------
+// Données d'affichage
+// ---------------------------------------------------------------------------
+$games = $pdo->query("SELECT id, name, scoring_mode FROM games ORDER BY name")->fetchAll();
+$gamesById = array_column($games, null, 'id');
+
+// Jeux déjà classés
+$scoredGameIds = $pdo->query("
+    SELECT game_id FROM points_history
+    WHERE game_id IS NOT NULL AND " . RANKED_ROWS . "
+    GROUP BY game_id ORDER BY MIN(created_at)
+")->fetchAll(PDO::FETCH_COLUMN);
+
+// Jeu sélectionné et sa saisie actuelle (pour pré-remplir la grille)
+$selectedGame = isset($_GET['game']) ? ($gamesById[(int)$_GET['game']] ?? null) : null;
+$current = [];
+if ($selectedGame) {
+    $stmt = $pdo->prepare("SELECT team_id, position, player1_position, player2_position FROM points_history WHERE game_id = ? AND " . RANKED_ROWS);
+    $stmt->execute([$selectedGame['id']]);
+    foreach ($stmt as $row) {
+        $current[$row['team_id']] = $row;
+    }
+}
+
+// Nombre de places proposées : au moins le barème, au moins le nombre de concurrents
+$competitors = 0;
+foreach ($teams as $t) {
+    $competitors += ($selectedGame && $selectedGame['scoring_mode'] === 'individual')
+        ? (int)!empty($t['player1_id']) + (int)!empty($t['player2_id'])
+        : 1;
+}
+$maxPosition = max(count($preset), $competitors, 1);
+
+// Tableau des scores : points par équipe et par jeu
+$matrix = [];
+$matrixGames = [];
+foreach ($pdo->query("SELECT team_id, game_id, SUM(points) AS pts, MIN(created_at) AS first FROM points_history GROUP BY team_id, game_id ORDER BY first") as $row) {
+    $gid = $row['game_id'] === null ? 'bonus' : (int)$row['game_id'];
+    $matrix[$row['team_id']][$gid] = ($matrix[$row['team_id']][$gid] ?? 0) + (int)$row['pts'];
+    if ($gid !== 'bonus' && !in_array($gid, $matrixGames, true)) $matrixGames[] = $gid;
+}
+$hasBonus = false;
+foreach ($matrix as $cols) { if (isset($cols['bonus'])) { $hasBonus = true; break; } }
+$ranking = $teams;
+usort($ranking, function ($a, $b) { return $b['points'] - $a['points']; });
+
+// Historique
+$history = $pdo->query("
+    SELECT ph.*, t.name AS team_name, g.name AS game_name,
+           u1.username AS player1_name, u2.username AS player2_name
     FROM points_history ph
     LEFT JOIN teams t ON ph.team_id = t.id
     LEFT JOIN games g ON ph.game_id = g.id
@@ -159,8 +213,12 @@ $stmt = $pdo->query("
     LEFT JOIN users u2 ON t.player2_id = u2.id
     ORDER BY ph.created_at DESC
     LIMIT 50
-");
-$history = $stmt->fetchAll();
+")->fetchAll();
+
+function placeLabel($p) {
+    $medals = [1 => '🥇', 2 => '🥈', 3 => '🥉'];
+    return $medals[$p] ?? $p . 'e';
+}
 
 $pageTitle = "Gestion des points";
 $isAdmin = true;
@@ -173,343 +231,187 @@ include '../includes/header.php';
         <a href="index.php" class="btn-secondary">← Retour</a>
     </div>
 
-    <?php if ($success): ?>
-        <div class="alert alert-success"><?= htmlspecialchars($success) ?></div>
-    <?php endif; ?>
+    <?php if ($success): ?><div class="alert alert-success"><?= htmlspecialchars($success) ?></div><?php endif; ?>
+    <?php if ($error): ?><div class="alert alert-error"><?= htmlspecialchars($error) ?></div><?php endif; ?>
 
-    <?php if ($error): ?>
-        <div class="alert alert-error"><?= htmlspecialchars($error) ?></div>
-    <?php endif; ?>
-
-    <!-- Formulaire d'ajout de points -->
+    <!-- 1. Choix du jeu -->
     <div class="card">
-        <h2>Ajouter des points</h2>
+        <h2>1. Choisis le jeu</h2>
+        <div class="game-chips">
+            <?php foreach ($games as $g):
+                $isScored = in_array((int)$g['id'], array_map('intval', $scoredGameIds), true);
+                $isActive = $selectedGame && (int)$selectedGame['id'] === (int)$g['id'];
+            ?>
+                <a href="?game=<?= $g['id'] ?>" class="game-chip <?= $isScored ? 'scored' : '' ?> <?= $isActive ? 'active' : '' ?>">
+                    <?= $isScored ? '✓ ' : '' ?><?= htmlspecialchars($g['name']) ?>
+                    <small><?= $g['scoring_mode'] === 'individual' ? 'indiv.' : 'équipe' ?></small>
+                </a>
+            <?php endforeach; ?>
+        </div>
+        <p class="hint">✓ = classement déjà saisi (tu peux le rouvrir pour le corriger).</p>
+    </div>
 
-        <!-- Tabs pour choisir le mode -->
-        <div style="margin-bottom: 20px; border-bottom: 2px solid var(--border);">
-            <button type="button" class="tab-btn active" onclick="switchMode('preset')" id="presetTab">
-                🎯 Avec barème
-            </button>
-            <button type="button" class="tab-btn" onclick="switchMode('manual')" id="manualTab">
-                ✏️ Saisie manuelle
-            </button>
+    <!-- 2. Classement du jeu -->
+    <?php if ($selectedGame):
+        $isIndividual = $selectedGame['scoring_mode'] === 'individual';
+    ?>
+    <div class="card">
+        <div class="scores-head">
+            <h2>2. Classement — <?= htmlspecialchars($selectedGame['name']) ?></h2>
+            <form method="POST" class="mode-switch">
+                <input type="hidden" name="game_id" value="<?= $selectedGame['id'] ?>">
+                <input type="hidden" name="set_mode" value="1">
+                <button name="scoring_mode" value="team" class="<?= !$isIndividual ? 'on' : '' ?>">👥 Par équipe</button>
+                <button name="scoring_mode" value="individual" class="<?= $isIndividual ? 'on' : '' ?>">👤 Individuel</button>
+            </form>
         </div>
 
-        <form method="POST" class="form" id="pointsForm">
-            <input type="hidden" name="scoring_mode" id="scoringMode" value="preset">
+        <p class="hint">
+            Clique la place de chaque <?= $isIndividual ? 'joueur' : 'équipe' ?>. Laisse « — » pour ceux qui n'ont pas joué.
+            Les ex æquo sont autorisés (signalés en orange).
+            <?php if (!empty($current)): ?><br><strong>Ce jeu est déjà classé :</strong> enregistrer remplace l'ancien classement (les bonus/malus ne sont pas touchés).<?php endif; ?>
+        </p>
 
-            <!-- Mode Barème -->
-            <div id="presetMode">
-                <div class="form-group">
-                    <label>Jeu *</label>
-                    <select name="game_id" id="gameSelect" required onchange="updateScoringInfo()">
-                        <option value="">Sélectionner un jeu</option>
-                        <?php foreach ($games as $game): ?>
-                            <option value="<?= $game['id'] ?>" data-mode="<?= $game['scoring_mode'] ?>">
-                                <?= htmlspecialchars($game['name']) ?>
-                                <?= $game['scoring_mode'] === 'individual' ? ' (Individuel)' : ' (Équipe)' ?>
-                            </option>
+        <form method="POST" id="scoresForm">
+            <input type="hidden" name="game_id" value="<?= $selectedGame['id'] ?>">
+            <input type="hidden" name="save_game_scores" value="1">
+
+            <div class="score-grid" style="--places: <?= $maxPosition ?>">
+                <?php foreach ($teams as $team):
+                    $tid = $team['id'];
+                    $rows = $isIndividual
+                        ? array_filter([
+                            1 => $team['player1_id'] ? $team['player1_name'] : null,
+                            2 => $team['player2_id'] ? $team['player2_name'] : null,
+                          ])
+                        : [0 => null];
+                    if (empty($rows)) continue;
+                ?>
+                    <div class="score-team" data-team="<?= $tid ?>">
+                        <?php foreach ($rows as $slot => $playerName):
+                            $field = $isIndividual ? "pos[$tid][$slot]" : "pos[$tid]";
+                            $currentPos = $isIndividual
+                                ? (int)($current[$tid]["player{$slot}_position"] ?? 0)
+                                : (int)($current[$tid]['position'] ?? 0);
+                        ?>
+                            <div class="score-row">
+                                <div class="score-name">
+                                    <?php if ($isIndividual): ?>
+                                        <?= htmlspecialchars($playerName) ?>
+                                        <?php if ($team['player2_id']): ?><small><?= htmlspecialchars($team['name']) ?></small><?php endif; ?>
+                                    <?php else: ?>
+                                        <?= htmlspecialchars($team['name']) ?>
+                                        <?php if ($team['player1_name'] && $team['player2_name']): ?>
+                                            <small><?= htmlspecialchars($team['player1_name']) ?> & <?= htmlspecialchars($team['player2_name']) ?></small>
+                                        <?php endif; ?>
+                                    <?php endif; ?>
+                                </div>
+                                <div class="place-picker">
+                                    <label class="place none">
+                                        <input type="radio" name="<?= $field ?>" value="" <?= $currentPos === 0 ? 'checked' : '' ?>>
+                                        <span>—</span>
+                                    </label>
+                                    <?php for ($p = 1; $p <= $maxPosition; $p++): ?>
+                                        <label class="place">
+                                            <input type="radio" name="<?= $field ?>" value="<?= $p ?>" data-points="<?= pointsForPosition($preset, $p) ?>" <?= $currentPos === $p ? 'checked' : '' ?>>
+                                            <span><?= placeLabel($p) ?><small><?= pointsForPosition($preset, $p) ?> pts</small></span>
+                                        </label>
+                                    <?php endfor; ?>
+                                </div>
+                            </div>
                         <?php endforeach; ?>
-                    </select>
-                </div>
-
-                <div class="form-group">
-                    <label>Équipe *</label>
-                    <select name="team_id" id="teamSelect" required onchange="updatePlayerInfo()">
-                        <option value="">Sélectionner une équipe</option>
-                        <?php foreach ($teams as $team): ?>
-                            <option value="<?= $team['id'] ?>"
-                                    data-player1="<?= htmlspecialchars($teamPlayers[$team['id']]['player1'] ?? '') ?>"
-                                    data-player2="<?= htmlspecialchars($teamPlayers[$team['id']]['player2'] ?? '') ?>">
-                                <?= htmlspecialchars($team['name']) ?> (<?= $team['points'] ?> pts)
-                            </option>
-                        <?php endforeach; ?>
-                    </select>
-                </div>
-
-                <div class="form-group">
-                    <label>Position *</label>
-                    <select name="position" id="positionSelect" required onchange="updatePointsPreview()">
-                        <option value="">Sélectionner une position</option>
-                        <?php foreach ($preset as $p): ?>
-                            <option value="<?= $p['position'] ?>" data-points="<?= $p['points'] ?>">
-                                <?php
-                                $medals = ['🥇', '🥈', '🥉'];
-                                echo isset($medals[$p['position']-1]) ? $medals[$p['position']-1] . ' ' : '';
-                                ?>
-                                <?= $p['position'] ?><?= $p['position'] == 1 ? 'er' : 'ème' ?> place - <?= $p['points'] ?> points
-                            </option>
-                        <?php endforeach; ?>
-                    </select>
-                </div>
-
-                <!-- Zone pour le mode individuel -->
-                <div id="individualMode" style="display: none;">
-                    <div class="alert alert-info">
-                        <strong>Mode Individuel</strong>
-                        <p style="margin: 5px 0;">Saisissez la position de chaque joueur. Les points seront additionnés pour l'équipe.</p>
+                        <div class="score-total">+<span>0</span> pts</div>
                     </div>
-
-                    <div id="playerInputs"></div>
-
-                    <div class="points-box">
-                        <strong>Total pour l'équipe : <span id="totalPoints">0</span> points</strong>
-                    </div>
-                </div>
-
-                <!-- Zone pour le mode équipe -->
-                <div id="teamMode" style="display: none;">
-                    <div class="points-box">
-                        <strong>Points à ajouter : <span id="teamPoints">0</span> points</strong>
-                    </div>
-                </div>
+                <?php endforeach; ?>
             </div>
 
-            <!-- Mode Manuel -->
-            <div id="manualMode" style="display: none;">
-                <div class="form-group">
-                    <label>Équipe *</label>
-                    <select name="manual_team_id" id="manualTeamId">
-                        <option value="">Sélectionner une équipe</option>
-                        <?php foreach ($teams as $team): ?>
-                            <option value="<?= $team['id'] ?>">
-                                <?= htmlspecialchars($team['name']) ?> (<?= $team['points'] ?> pts)
-                            </option>
-                        <?php endforeach; ?>
-                    </select>
-                </div>
-
-                <div class="form-group">
-                    <label>Jeu (optionnel)</label>
-                    <select name="manual_game_id" id="manualGameId">
-                        <option value="">Aucun jeu spécifique</option>
-                        <?php foreach ($games as $game): ?>
-                            <option value="<?= $game['id'] ?>">
-                                <?= htmlspecialchars($game['name']) ?>
-                            </option>
-                        <?php endforeach; ?>
-                    </select>
-                </div>
-
-                <div class="form-group">
-                    <label>Points * (utilisez un nombre négatif pour retirer)</label>
-                    <input type="number" name="manual_points" id="manualPoints" placeholder="Ex: 10 ou -5">
-                    <small>Entrez un nombre positif pour ajouter, négatif pour retirer</small>
-                </div>
-
-                <div class="form-group">
-                    <label>Raison (optionnel)</label>
-                    <input type="text" name="reason" placeholder="Ex: Bonus spécial">
-                </div>
+            <div class="score-actions">
+                <button type="button" class="btn-secondary" id="clearScores">Tout remettre à « — »</button>
+                <button type="submit" class="btn-primary">💾 Enregistrer le classement</button>
             </div>
-
-            <button type="submit" name="add_points" class="btn-primary" style="width: 100%; margin-top: 20px;">
-                💾 Enregistrer les points
-            </button>
         </form>
     </div>
+    <?php endif; ?>
 
-
-    <script>
-    const presetData = <?= json_encode($preset) ?>;
-    const teamPlayersData = <?= json_encode($teamPlayers) ?>;
-
-    function switchMode(mode) {
-        const presetMode = document.getElementById('presetMode');
-        const manualMode = document.getElementById('manualMode');
-        const presetTab = document.getElementById('presetTab');
-        const manualTab = document.getElementById('manualTab');
-        const scoringMode = document.getElementById('scoringMode');
-
-        // Champs du mode barème
-        const gameSelect = document.getElementById('gameSelect');
-        const teamSelect = document.getElementById('teamSelect');
-        const positionSelect = document.getElementById('positionSelect');
-
-        if (mode === 'preset') {
-            presetMode.style.display = 'block';
-            manualMode.style.display = 'none';
-            presetTab.classList.add('active');
-            manualTab.classList.remove('active');
-            scoringMode.value = 'preset';
-
-            // Activer la validation pour le mode barème
-            gameSelect.setAttribute('required', 'required');
-            teamSelect.setAttribute('required', 'required');
-            positionSelect.setAttribute('required', 'required');
-        } else {
-            presetMode.style.display = 'none';
-            manualMode.style.display = 'block';
-            presetTab.classList.remove('active');
-            manualTab.classList.add('active');
-            scoringMode.value = 'manual';
-
-            // Désactiver la validation pour le mode barème
-            gameSelect.removeAttribute('required');
-            teamSelect.removeAttribute('required');
-            positionSelect.removeAttribute('required');
-        }
-    }
-
-    function updateScoringInfo() {
-        const gameSelect = document.getElementById('gameSelect');
-        const selectedOption = gameSelect.options[gameSelect.selectedIndex];
-        const mode = selectedOption.dataset.mode;
-
-        const individualMode = document.getElementById('individualMode');
-        const teamMode = document.getElementById('teamMode');
-
-        if (mode === 'individual') {
-            individualMode.style.display = 'block';
-            teamMode.style.display = 'none';
-            updatePlayerInfo();
-        } else {
-            individualMode.style.display = 'none';
-            teamMode.style.display = 'block';
-        }
-
-        updatePointsPreview();
-    }
-
-    function updatePlayerInfo() {
-        const teamSelect = document.getElementById('teamSelect');
-        const selectedOption = teamSelect.options[teamSelect.selectedIndex];
-        const player1 = selectedOption.dataset.player1;
-        const player2 = selectedOption.dataset.player2;
-
-        const playerInputs = document.getElementById('playerInputs');
-        playerInputs.innerHTML = `
-            <div class="form-group">
-                <label>${player1 || 'Joueur 1'} - Position</label>
-                <select name="player1_position" id="player1Position" onchange="calculateIndividualPoints()">
-                    <option value="">Sélectionner</option>
-                    ${presetData.map(p => `<option value="${p.position}" data-points="${p.points}">${p.position}${p.position == 1 ? 'er' : 'ème'} - ${p.points} pts</option>`).join('')}
-                </select>
-                <input type="hidden" name="player1_points" id="player1Points" value="0">
-            </div>
-            <div class="form-group">
-                <label>${player2 || 'Joueur 2'} - Position</label>
-                <select name="player2_position" id="player2Position" onchange="calculateIndividualPoints()">
-                    <option value="">Sélectionner</option>
-                    ${presetData.map(p => `<option value="${p.position}" data-points="${p.points}">${p.position}${p.position == 1 ? 'er' : 'ème'} - ${p.points} pts</option>`).join('')}
-                </select>
-                <input type="hidden" name="player2_points" id="player2Points" value="0">
-            </div>
-        `;
-    }
-
-    function calculateIndividualPoints() {
-        const player1Select = document.getElementById('player1Position');
-        const player2Select = document.getElementById('player2Position');
-
-        const player1Points = player1Select.selectedIndex > 0 ?
-            parseInt(player1Select.options[player1Select.selectedIndex].dataset.points) : 0;
-        const player2Points = player2Select.selectedIndex > 0 ?
-            parseInt(player2Select.options[player2Select.selectedIndex].dataset.points) : 0;
-
-        document.getElementById('player1Points').value = player1Points;
-        document.getElementById('player2Points').value = player2Points;
-
-        const total = player1Points + player2Points;
-        document.getElementById('totalPoints').textContent = total;
-    }
-
-    function updatePointsPreview() {
-        const gameSelect = document.getElementById('gameSelect');
-        const selectedGame = gameSelect.options[gameSelect.selectedIndex];
-        const mode = selectedGame.dataset.mode;
-
-        if (mode === 'team') {
-            const positionSelect = document.getElementById('positionSelect');
-            const selectedPosition = positionSelect.options[positionSelect.selectedIndex];
-            const points = selectedPosition.dataset.points || 0;
-            document.getElementById('teamPoints').textContent = points;
-        }
-    }
-
-    // Validation du formulaire avant soumission
-    document.getElementById('pointsForm').addEventListener('submit', function(e) {
-        const scoringMode = document.getElementById('scoringMode').value;
-
-        if (scoringMode === 'preset') {
-            // Mode barème : vérifier les champs requis
-            const gameId = document.getElementById('gameSelect').value;
-            const teamId = document.getElementById('teamSelect').value;
-            const position = document.getElementById('positionSelect').value;
-
-            if (!gameId || !teamId || !position) {
-                e.preventDefault();
-                alert('Veuillez remplir tous les champs obligatoires (Jeu, Équipe, Position).');
-                return false;
-            }
-        } else {
-            // Mode manuel : vérifier les champs requis
-            const teamId = document.getElementById('manualTeamId').value;
-            const points = document.getElementById('manualPoints').value;
-
-            if (!teamId || !points || points == '0') {
-                e.preventDefault();
-                alert('Veuillez sélectionner une équipe et entrer un nombre de points (différent de 0).');
-                return false;
-            }
-        }
-    });
-    </script>
-
-    <!-- Classement actuel -->
+    <!-- Tableau des scores -->
     <div class="card">
-        <h2>🏆 Classement actuel</h2>
-        <?php if (count($teams) > 0): ?>
-            <table class="table">
-                <thead>
-                    <tr>
-                        <th>Position</th>
-                        <th>Équipe</th>
-                        <th>Points</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    <?php 
-                    // Trier par points décroissants
-                    usort($teams, function($a, $b) {
-                        return $b['points'] - $a['points'];
-                    });
-                    
-                    $position = 1;
-                    foreach ($teams as $team): 
-                    ?>
-                        <tr>
-                            <td>
-                                <?php if ($position == 1): ?>
-                                    🥇
-                                <?php elseif ($position == 2): ?>
-                                    🥈
-                                <?php elseif ($position == 3): ?>
-                                    🥉
-                                <?php else: ?>
-                                    <?= $position ?>
-                                <?php endif; ?>
-                            </td>
-                            <td><?= htmlspecialchars($team['name']) ?></td>
-                            <td><strong><?= $team['points'] ?></strong> pts</td>
-                        </tr>
-                    <?php 
-                        $position++;
-                    endforeach; 
-                    ?>
-                </tbody>
-            </table>
-        <?php else: ?>
+        <h2>📊 Tableau des scores</h2>
+        <?php if (empty($teams)): ?>
             <p class="empty-state">Aucune équipe créée</p>
+        <?php else: ?>
+            <div class="matrix-wrap">
+                <table class="table score-matrix">
+                    <thead>
+                        <tr>
+                            <th>#</th>
+                            <th>Équipe</th>
+                            <?php foreach ($matrixGames as $gid): ?>
+                                <th><a href="?game=<?= $gid ?>"><?= htmlspecialchars($gamesById[$gid]['name'] ?? 'Jeu supprimé') ?></a></th>
+                            <?php endforeach; ?>
+                            <?php if ($hasBonus): ?><th>Bonus</th><?php endif; ?>
+                            <th>Total</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <?php foreach ($ranking as $i => $team): ?>
+                            <tr>
+                                <td><?= placeLabel($i + 1) ?></td>
+                                <td><?= htmlspecialchars($team['name']) ?></td>
+                                <?php foreach ($matrixGames as $gid): $v = $matrix[$team['id']][$gid] ?? null; ?>
+                                    <td class="<?= $v === null ? 'empty' : '' ?>"><?= $v === null ? '·' : $v ?></td>
+                                <?php endforeach; ?>
+                                <?php if ($hasBonus): $v = $matrix[$team['id']]['bonus'] ?? null; ?>
+                                    <td class="<?= $v === null ? 'empty' : '' ?>"><?= $v === null ? '·' : ($v > 0 ? '+' : '') . $v ?></td>
+                                <?php endif; ?>
+                                <td><strong><?= $team['points'] ?></strong></td>
+                            </tr>
+                        <?php endforeach; ?>
+                    </tbody>
+                </table>
+            </div>
         <?php endif; ?>
     </div>
+
+    <!-- Bonus / malus -->
+    <details class="card">
+        <summary><h2 style="display:inline">✏️ Bonus / malus manuel</h2></summary>
+        <form method="POST" class="form" style="margin-top: 18px;">
+            <div class="form-group">
+                <label>Équipe *</label>
+                <select name="team_id" required>
+                    <option value="">Sélectionner une équipe</option>
+                    <?php foreach ($teams as $team): ?>
+                        <option value="<?= $team['id'] ?>"><?= htmlspecialchars($team['name']) ?> (<?= $team['points'] ?> pts)</option>
+                    <?php endforeach; ?>
+                </select>
+            </div>
+            <div class="form-group">
+                <label>Jeu (optionnel)</label>
+                <select name="game_id">
+                    <option value="">Aucun jeu spécifique</option>
+                    <?php foreach ($games as $g): ?>
+                        <option value="<?= $g['id'] ?>" <?= $selectedGame && $selectedGame['id'] == $g['id'] ? 'selected' : '' ?>><?= htmlspecialchars($g['name']) ?></option>
+                    <?php endforeach; ?>
+                </select>
+            </div>
+            <div class="form-group">
+                <label>Points * (négatif pour retirer)</label>
+                <input type="number" name="points" placeholder="Ex: 5 ou -3" required>
+            </div>
+            <div class="form-group">
+                <label>Raison (optionnel)</label>
+                <input type="text" name="reason" placeholder="Ex: Bonus fair-play">
+            </div>
+            <button type="submit" name="add_bonus" class="btn-primary">Ajouter</button>
+        </form>
+    </details>
 
     <!-- Historique -->
     <div class="card">
         <h2>📜 Historique des points (50 dernières entrées)</h2>
         <?php if (count($history) > 0): ?>
             <table class="table">
-<thead>
+                <thead>
                     <tr>
                         <th>Date</th>
                         <th>Équipe</th>
@@ -524,7 +426,7 @@ include '../includes/header.php';
                     <?php foreach ($history as $entry): ?>
                         <tr>
                             <td><?= date('d/m/Y H:i', strtotime($entry['created_at'])) ?></td>
-                            <td><?= htmlspecialchars($entry['team_name']) ?></td>
+                            <td><?= htmlspecialchars($entry['team_name'] ?? '') ?></td>
                             <td><?= $entry['game_name'] ? htmlspecialchars($entry['game_name']) : '-' ?></td>
                             <td>
                                 <span class="<?= $entry['points'] > 0 ? 'text-success' : 'text-danger' ?>">
@@ -532,30 +434,25 @@ include '../includes/header.php';
                                 </span>
                             </td>
                             <td>
-                                <?php if ($entry['player1_points'] || $entry['player2_points']): ?>
-                                    <small style="color: var(--gray);">
-                                        <?= htmlspecialchars($entry['player1_name']) ?>: <?= $entry['player1_points'] ?> pts<br>
-                                        <?= htmlspecialchars($entry['player2_name']) ?>: <?= $entry['player2_points'] ?> pts
+                                <?php if ($entry['player1_position'] || $entry['player2_position'] || $entry['player1_points'] || $entry['player2_points']): ?>
+                                    <small style="color: var(--muted);">
+                                        <?php if ($entry['player1_name']): ?>
+                                            <?= htmlspecialchars($entry['player1_name']) ?>: <?= $entry['player1_position'] ? placeLabel((int)$entry['player1_position']) . ' · ' : '' ?><?= (int)$entry['player1_points'] ?> pts<br>
+                                        <?php endif; ?>
+                                        <?php if ($entry['player2_name']): ?>
+                                            <?= htmlspecialchars($entry['player2_name']) ?>: <?= $entry['player2_position'] ? placeLabel((int)$entry['player2_position']) . ' · ' : '' ?><?= (int)$entry['player2_points'] ?> pts
+                                        <?php endif; ?>
                                     </small>
                                 <?php elseif ($entry['position']): ?>
-                                    <small style="color: var(--gray);">
-                                        <?php
-                                        $medals = ['🥇', '🥈', '🥉'];
-                                        echo isset($medals[$entry['position']-1]) ? $medals[$entry['position']-1] . ' ' : '';
-                                        ?>
-                                        <?= $entry['position'] ?><?= $entry['position'] == 1 ? 'er' : 'ème' ?>
-                                    </small>
+                                    <small style="color: var(--muted);"><?= placeLabel((int)$entry['position']) ?></small>
                                 <?php else: ?>
                                     -
                                 <?php endif; ?>
                             </td>
                             <td><?= $entry['reason'] ? htmlspecialchars($entry['reason']) : '-' ?></td>
                             <td>
-                                <a href="?delete=<?= $entry['id'] ?>"
-                                   class="btn-delete"
-                                   onclick="return confirm('Supprimer cette entrée et ajuster les points ?')">
-                                    🗑️
-                                </a>
+                                <a href="?delete=<?= $entry['id'] ?>" class="btn-delete"
+                                   onclick="return confirm('Supprimer cette entrée et ajuster les points ?')">🗑️</a>
                             </td>
                         </tr>
                     <?php endforeach; ?>
@@ -566,5 +463,36 @@ include '../includes/header.php';
         <?php endif; ?>
     </div>
 </div>
+
+<script>
+(function () {
+    const form = document.getElementById('scoresForm');
+    if (!form) return;
+
+    function refresh() {
+        // Total par équipe
+        form.querySelectorAll('.score-team').forEach(team => {
+            let total = 0;
+            team.querySelectorAll('input[type=radio]:checked').forEach(r => total += parseInt(r.dataset.points || 0, 10));
+            team.querySelector('.score-total span').textContent = total;
+            team.classList.toggle('has-score', team.querySelector('input[type=radio]:checked:not([value=""])') !== null);
+        });
+
+        // Ex æquo : places choisies plusieurs fois
+        const counts = {};
+        form.querySelectorAll('input[type=radio]:checked:not([value=""])').forEach(r => counts[r.value] = (counts[r.value] || 0) + 1);
+        form.querySelectorAll('.place input[type=radio]').forEach(r => {
+            r.parentElement.classList.toggle('tie', r.checked && r.value !== '' && counts[r.value] > 1);
+        });
+    }
+
+    form.addEventListener('change', refresh);
+    document.getElementById('clearScores').addEventListener('click', () => {
+        form.querySelectorAll('.place.none input').forEach(r => r.checked = true);
+        refresh();
+    });
+    refresh();
+})();
+</script>
 
 <?php include '../includes/footer.php'; ?>
