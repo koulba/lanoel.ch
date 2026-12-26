@@ -18,6 +18,27 @@ function ensurePointsHistoryPositions($pdo) {
 }
 ensurePointsHistoryPositions($pdo);
 
+// Barème pour 11 joueurs : le dernier gagne 1 pt, +1 par place, bonus podium (+1 / +2 / +4)
+// Remplace une seule fois l'ancien barème par défaut (16/13/10/7/5/3) ; un barème modifié à la main n'est pas touché
+function ensurePresetFor11($pdo) {
+    if (!empty($_SESSION['preset_v2'])) return;
+    $rows = $pdo->query("SELECT position, points FROM scoring_preset_details WHERE preset_id = 1 ORDER BY position")
+                ->fetchAll(PDO::FETCH_KEY_PAIR);
+    $oldDefault = [1 => 16, 2 => 13, 3 => 10, 4 => 7, 5 => 5, 6 => 3];
+    if (array_map('intval', $rows) == $oldDefault) {
+        $newPreset = [1 => 15, 2 => 12, 3 => 10, 4 => 8, 5 => 7, 6 => 6, 7 => 5, 8 => 4, 9 => 3, 10 => 2, 11 => 1];
+        $pdo->beginTransaction();
+        $pdo->exec("DELETE FROM scoring_preset_details WHERE preset_id = 1");
+        $insert = $pdo->prepare("INSERT INTO scoring_preset_details (preset_id, position, points) VALUES (1, ?, ?)");
+        foreach ($newPreset as $position => $points) {
+            $insert->execute([$position, $points]);
+        }
+        $pdo->commit();
+    }
+    $_SESSION['preset_v2'] = 1;
+}
+ensurePresetFor11($pdo);
+
 // Barème : position => points (au-delà du barème : 0 point)
 $preset = [];
 foreach ($pdo->query("SELECT position, points FROM scoring_preset_details WHERE preset_id = 1 ORDER BY position") as $row) {
@@ -268,7 +289,8 @@ include '../includes/header.php';
 
         <p class="hint">
             Clique la place de chaque <?= $isIndividual ? 'joueur' : 'équipe' ?>. Laisse « — » pour ceux qui n'ont pas joué.
-            Les ex æquo sont autorisés (signalés en orange).
+            Les ex æquo sont autorisés (signalés en orange) et gagnent les mêmes points.
+            <br>Barème : <?= implode(' · ', array_map(function ($p, $pts) { return placeLabel($p) . ' ' . $pts; }, array_keys($preset), $preset)) ?> pts.
             <?php if (!empty($current)): ?><br><strong>Ce jeu est déjà classé :</strong> enregistrer remplace l'ancien classement (les bonus/malus ne sont pas touchés).<?php endif; ?>
         </p>
 
