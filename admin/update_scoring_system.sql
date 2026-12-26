@@ -23,21 +23,20 @@ CREATE TABLE IF NOT EXISTS scoring_preset_details (
 
 -- 4. Insérer le barème par défaut pour les jeux d'équipe
 INSERT INTO scoring_presets (id, name, description) VALUES
-(1, 'Barème Standard', 'Barème 11 places : dernier = 1 pt, +1 par place, bonus podium');
+(1, 'Barème Standard', 'Barème 10 places : dernier = 1 pt, +1 par place, bonus podium');
 
 -- 5. Insérer les points pour chaque position
 INSERT INTO scoring_preset_details (preset_id, position, points) VALUES
-(1, 1, 15),
-(1, 2, 12),
-(1, 3, 10),
-(1, 4, 8),
-(1, 5, 7),
-(1, 6, 6),
-(1, 7, 5),
-(1, 8, 4),
-(1, 9, 3),
-(1, 10, 2),
-(1, 11, 1);
+(1, 1, 14),
+(1, 2, 11),
+(1, 3, 9),
+(1, 4, 7),
+(1, 5, 6),
+(1, 6, 5),
+(1, 7, 4),
+(1, 8, 3),
+(1, 9, 2),
+(1, 10, 1);
 
 -- 6. Mettre à jour les jeux d'équipe existants
 UPDATE games SET scoring_mode = 'team'

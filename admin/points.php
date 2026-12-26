@@ -18,15 +18,18 @@ function ensurePointsHistoryPositions($pdo) {
 }
 ensurePointsHistoryPositions($pdo);
 
-// Barème pour 11 joueurs : le dernier gagne 1 pt, +1 par place, bonus podium (+1 / +2 / +4)
-// Remplace une seule fois l'ancien barème par défaut (16/13/10/7/5/3) ; un barème modifié à la main n'est pas touché
-function ensurePresetFor11($pdo) {
-    if (!empty($_SESSION['preset_v2'])) return;
+// Barème pour 10 joueurs : le dernier gagne 1 pt, +1 par place, bonus podium (+1 / +2 / +4)
+// Remplace une seule fois les anciens barèmes par défaut (6 places, puis 11 places) ; un barème modifié à la main n'est pas touché
+function ensurePresetFor10($pdo) {
+    if (!empty($_SESSION['preset_v3'])) return;
     $rows = $pdo->query("SELECT position, points FROM scoring_preset_details WHERE preset_id = 1 ORDER BY position")
                 ->fetchAll(PDO::FETCH_KEY_PAIR);
-    $oldDefault = [1 => 16, 2 => 13, 3 => 10, 4 => 7, 5 => 5, 6 => 3];
-    if (array_map('intval', $rows) == $oldDefault) {
-        $newPreset = [1 => 15, 2 => 12, 3 => 10, 4 => 8, 5 => 7, 6 => 6, 7 => 5, 8 => 4, 9 => 3, 10 => 2, 11 => 1];
+    $oldDefaults = [
+        [1 => 16, 2 => 13, 3 => 10, 4 => 7, 5 => 5, 6 => 3],
+        [1 => 15, 2 => 12, 3 => 10, 4 => 8, 5 => 7, 6 => 6, 7 => 5, 8 => 4, 9 => 3, 10 => 2, 11 => 1],
+    ];
+    if (in_array(array_map('intval', $rows), $oldDefaults)) {
+        $newPreset = [1 => 14, 2 => 11, 3 => 9, 4 => 7, 5 => 6, 6 => 5, 7 => 4, 8 => 3, 9 => 2, 10 => 1];
         $pdo->beginTransaction();
         $pdo->exec("DELETE FROM scoring_preset_details WHERE preset_id = 1");
         $insert = $pdo->prepare("INSERT INTO scoring_preset_details (preset_id, position, points) VALUES (1, ?, ?)");
@@ -35,9 +38,9 @@ function ensurePresetFor11($pdo) {
         }
         $pdo->commit();
     }
-    $_SESSION['preset_v2'] = 1;
+    $_SESSION['preset_v3'] = 1;
 }
-ensurePresetFor11($pdo);
+ensurePresetFor10($pdo);
 
 // Barème : position => points (au-delà du barème : 0 point)
 $preset = [];
