@@ -22,7 +22,7 @@ include 'includes/header.php';
             <h2>📺 Stream en Direct</h2>
             <div class="video-wrapper">
                 <iframe
-                    src="https://player.twitch.tv/?channel=vexatwitch&parent=<?= $_SERVER['HTTP_HOST'] ?>"
+                    src="https://player.twitch.tv/?channel=idkoulba&parent=<?= $_SERVER['HTTP_HOST'] ?>"
                     frameborder="0"
                     allowfullscreen="true"
                     scrolling="no">
