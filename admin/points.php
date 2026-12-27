@@ -54,6 +54,18 @@ function pointsForPosition($preset, $position) {
 // Les lignes « classement » d'un jeu (par opposition aux bonus/malus saisis à la main)
 const RANKED_ROWS = "(position IS NOT NULL OR player1_position IS NOT NULL OR player2_position IS NOT NULL)";
 
+// Jeux joués en 2 grandes équipes : chaque joueur garde son score perso et reçoit les points de son camp.
+// Les joueurs qui ne sont pas listés dans 'team1' vont dans l'équipe 2 (modifiable à la saisie).
+const CAMP_GAMES = [
+    'pratfall' => ['win' => 6, 'lose' => 0, 'team1' => ['Way', 'Liem', 'Julien', 'Thierry', 'Kioz0m']],
+];
+function normalizeName($name) {
+    return mb_strtolower(trim((string)$name), 'UTF-8');
+}
+function campConfig($gameName) {
+    return CAMP_GAMES[normalizeName($gameName)] ?? null;
+}
+
 // Équipes avec leurs joueurs
 $teams = $pdo->query("
     SELECT t.id, t.name, t.points, t.player1_id, t.player2_id,
@@ -82,12 +94,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['set_mode'])) {
 // ---------------------------------------------------------------------------
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_game_scores'])) {
     $gameId = (int)$_POST['game_id'];
-    $stmt = $pdo->prepare("SELECT id, scoring_mode FROM games WHERE id = ?");
+    $stmt = $pdo->prepare("SELECT id, name, scoring_mode FROM games WHERE id = ?");
     $stmt->execute([$gameId]);
     $game = $stmt->fetch();
     $positions = $_POST['pos'] ?? [];
+    $campGame = $game ? campConfig($game['name']) : null;
+    $winner = (int)($_POST['winner'] ?? 0);
 
-    if ($game) {
+    if ($campGame && !in_array($winner, [1, 2], true)) {
+        $_SESSION['error_message'] = "Choisis l'équipe gagnante.";
+    } elseif ($game) {
         $pdo->beginTransaction();
         try {
             // 1. Annuler l'ancien classement de ce jeu
@@ -114,7 +130,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_game_scores'])) 
 
             foreach ($teams as $team) {
                 $tid = $team['id'];
-                if ($game['scoring_mode'] === 'individual') {
+                if ($campGame) {
+                    $camp = (int)($_POST['camp'][$tid] ?? 0);
+                    if (!in_array($camp, [1, 2], true)) continue;
+                    $won = $camp === $winner;
+                    $pts = $won ? $campGame['win'] : $campGame['lose'];
+                    // La raison sert aussi à retrouver l'équipe du joueur quand on rouvre le jeu
+                    $insertTeam->execute([$tid, $gameId, $pts, $won ? 1 : 2, "Équipe $camp · " . ($won ? 'gagné' : 'perdu')]);
+                    $add->execute([$pts, $tid]);
+                } elseif ($game['scoring_mode'] === 'individual') {
                     $p1 = (int)($positions[$tid][1] ?? 0) ?: null;
                     $p2 = (int)($positions[$tid][2] ?? 0) ?: null;
                     if (!$p1 && !$p2) continue;
@@ -133,7 +157,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_game_scores'])) 
             }
 
             $pdo->commit();
-            $_SESSION['success_message'] = "Classement enregistré ($saved équipe(s)).";
+            $_SESSION['success_message'] = "Classement enregistré ($saved " . ($campGame ? 'joueur(s)' : 'équipe(s)') . ").";
         } catch (Throwable $e) {
             $pdo->rollBack();
             $_SESSION['error_message'] = "Erreur, rien n'a été enregistré : " . $e->getMessage();
@@ -197,10 +221,37 @@ $scoredGameIds = $pdo->query("
 $selectedGame = isset($_GET['game']) ? ($gamesById[(int)$_GET['game']] ?? null) : null;
 $current = [];
 if ($selectedGame) {
-    $stmt = $pdo->prepare("SELECT team_id, position, player1_position, player2_position FROM points_history WHERE game_id = ? AND " . RANKED_ROWS);
+    $stmt = $pdo->prepare("SELECT team_id, position, player1_position, player2_position, reason FROM points_history WHERE game_id = ? AND " . RANKED_ROWS);
     $stmt->execute([$selectedGame['id']]);
     foreach ($stmt as $row) {
         $current[$row['team_id']] = $row;
+    }
+}
+
+// Jeu en 2 équipes : composition (celle enregistrée, sinon celle par défaut) et gagnant
+$campGame = $selectedGame ? campConfig($selectedGame['name']) : null;
+$camps = [];
+$campWinner = 0;
+$campMissing = [];
+if ($campGame) {
+    $wanted = array_map('normalizeName', $campGame['team1']);
+    $found = [];
+    foreach ($teams as $t) {
+        $names = [normalizeName($t['player1_name']), normalizeName($t['name'])];
+        $match = array_intersect($wanted, $names);
+        $found = array_merge($found, $match);
+        $camps[$t['id']] = $match ? 1 : 2;
+    }
+    if ($current) {
+        foreach ($teams as $t) {
+            $row = $current[$t['id']] ?? null;
+            $camps[$t['id']] = $row && preg_match('/^Équipe ([12]) /u', (string)$row['reason'], $m) ? (int)$m[1] : 0;
+            if ($camps[$t['id']] && (int)$row['position'] === 1) $campWinner = $camps[$t['id']];
+        }
+    } else {
+        $campMissing = array_filter($campGame['team1'], function ($n) use ($found) {
+            return !in_array(normalizeName($n), $found, true);
+        });
     }
 }
 
@@ -268,7 +319,7 @@ include '../includes/header.php';
             ?>
                 <a href="?game=<?= $g['id'] ?>" class="game-chip <?= $isScored ? 'scored' : '' ?> <?= $isActive ? 'active' : '' ?>">
                     <?= $isScored ? '✓ ' : '' ?><?= htmlspecialchars($g['name']) ?>
-                    <small><?= $g['scoring_mode'] === 'individual' ? 'indiv.' : 'équipe' ?></small>
+                    <small><?= campConfig($g['name']) ? '2 équipes' : ($g['scoring_mode'] === 'individual' ? 'indiv.' : 'équipe') ?></small>
                 </a>
             <?php endforeach; ?>
         </div>
@@ -276,7 +327,69 @@ include '../includes/header.php';
     </div>
 
     <!-- 2. Classement du jeu -->
-    <?php if ($selectedGame):
+    <?php if ($campGame): ?>
+    <div class="card">
+        <h2>2. Résultat — <?= htmlspecialchars($selectedGame['name']) ?></h2>
+        <p class="hint">
+            Vérifie les équipes, puis clique l'équipe gagnante. Mets « — » pour ceux qui n'ont pas joué.
+            <br>Gagnants : <?= $campGame['win'] ?> pts par joueur · Perdants : <?= $campGame['lose'] ?> pt.
+            <?php if (!empty($current)): ?><br><strong>Ce jeu est déjà saisi :</strong> enregistrer remplace l'ancien résultat (les bonus/malus ne sont pas touchés).<?php endif; ?>
+        </p>
+        <?php if ($campMissing): ?>
+            <div class="alert alert-error">Pseudo introuvable : <?= htmlspecialchars(implode(', ', $campMissing)) ?>. Place ces joueurs à la main dans l'équipe 1.</div>
+        <?php endif; ?>
+
+        <form method="POST" id="campForm">
+            <input type="hidden" name="game_id" value="<?= $selectedGame['id'] ?>">
+            <input type="hidden" name="save_game_scores" value="1">
+
+            <div class="score-grid">
+                <?php foreach ($teams as $team): $tid = $team['id']; ?>
+                    <div class="score-team">
+                        <div class="score-row">
+                            <div class="score-name"><?= htmlspecialchars($team['name']) ?></div>
+                            <div class="place-picker">
+                                <?php foreach ([0 => '—', 1 => 'Équipe 1', 2 => 'Équipe 2'] as $c => $label): ?>
+                                    <label class="place <?= $c === 0 ? 'none' : '' ?>">
+                                        <input type="radio" name="camp[<?= $tid ?>]" value="<?= $c ?>" <?= $camps[$tid] === $c ? 'checked' : '' ?>>
+                                        <span><?= $label ?></span>
+                                    </label>
+                                <?php endforeach; ?>
+                            </div>
+                        </div>
+                    </div>
+                <?php endforeach; ?>
+            </div>
+
+            <h3 style="margin: 22px 0 10px;">Équipe gagnante</h3>
+            <div class="place-picker">
+                <?php foreach ([1, 2] as $c): ?>
+                    <label class="place">
+                        <input type="radio" name="winner" value="<?= $c ?>" required <?= $campWinner === $c ? 'checked' : '' ?>>
+                        <span>🏆 Équipe <?= $c ?><small data-camp-count="<?= $c ?>"></small></span>
+                    </label>
+                <?php endforeach; ?>
+            </div>
+
+            <div class="score-actions">
+                <button type="submit" class="btn-primary">💾 Enregistrer le résultat</button>
+            </div>
+        </form>
+    </div>
+    <script>
+    (function () {
+        const form = document.getElementById('campForm');
+        function count() {
+            form.querySelectorAll('[data-camp-count]').forEach(el => {
+                const n = form.querySelectorAll('input[name^="camp["][value="' + el.dataset.campCount + '"]:checked').length;
+                el.textContent = n + ' joueur' + (n > 1 ? 's' : '');
+            });
+        }
+        form.addEventListener('change', count);
+        count();
+    })();
+    </script>
+    <?php elseif ($selectedGame):
         $isIndividual = $selectedGame['scoring_mode'] === 'individual';
     ?>
     <div class="card">
